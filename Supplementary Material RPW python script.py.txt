@@ -1,0 +1,191 @@
+import os
+import re
+import csv
+from datetime import datetime
+
+
+# Input data set and output folder
+filename = "2022 Back to Basics September.csv"
+output_folder = 'reddit_posts'
+
+
+def parse_reddit_csv(csv_file):
+    posts = []
+    post_lookup = {}  # (title, url) → post object
+    comments_lookup = {}  # (post_key, comment_key) → comment object
+
+    with open(csv_file, encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+
+        for row in reader:
+            # Unique identifier for the post
+            post_key = (row['Post_title'].strip(), row['Post_URL'].strip())
+
+            # If this is a new post, create its structure
+            if post_key not in post_lookup:
+                post_obj = {
+                    "subreddit": row['Subreddit'].strip(),
+                    "title": row['Post_title'].strip(),
+                    "url": row['Post_URL'].strip(),
+                    "post_time": row['Post_post_time'].strip(),
+                    "text": row['Post_text'].strip(),
+                    "upvotes": int(row['Post_upvote']) if row['Post_upvote'].isdigit() else 0,
+                    "number_of_comments": int(row['Number_of_comments']) if row['Number_of_comments'].isdigit() else 0,
+                    "comments": []
+                }
+                post_lookup[post_key] = post_obj
+                posts.append(post_obj)
+
+            # The current post object
+            post_obj = post_lookup[post_key]
+
+            # Extract main comment
+            main_time = row['Main_comment_post_time'].strip()
+            main_text = row['Main_comment_text'].strip()
+            main_upvotes = row['Main_comment_upvote']
+            main_upvotes = int(main_upvotes) if main_upvotes.isdigit() else 0
+
+            if main_text:
+                main_key = (main_time, main_text)
+                if (post_key, main_key) not in comments_lookup:
+                    comments_lookup[(post_key, main_key)] = {
+                        "time": main_time,
+                        "text": main_text,
+                        "upvotes": main_upvotes,
+                        "replies": []
+                    }
+
+            # Extract reply
+            reply_time = row['Reply_time'].strip()
+            reply_text = row['Reply_text'].strip()
+            reply_upvotes = row['Reply_upvote']
+            reply_upvotes = int(
+                reply_upvotes) if reply_upvotes.isdigit() else 0
+
+            if reply_text:
+                reply_key = (reply_time, reply_text)
+                if (post_key, reply_key) not in comments_lookup:
+                    comments_lookup[(post_key, reply_key)] = {
+                        "time": reply_time,
+                        "text": reply_text,
+                        "upvotes": reply_upvotes,
+                        "replies": []
+                    }
+
+            # Attach reply to main comment
+            if main_text and reply_text:
+                main_comment = comments_lookup[(post_key, main_key)]
+                reply_comment = comments_lookup[(post_key, reply_key)]
+
+                # Prevent duplicates
+                if reply_comment not in main_comment['replies']:
+                    main_comment['replies'].append(reply_comment)
+
+        # After reading all rows, attach top-level comments to their posts
+        for (post_key, _), comment_obj in comments_lookup.items():
+            # A top-level comment appears only if it's never a reply
+            is_reply = any(
+                comment_obj in parent['replies']
+                for (pk, _), parent in comments_lookup.items()
+                if pk == post_key
+            )
+            if not is_reply:
+                post_lookup[post_key]['comments'].append(comment_obj)
+
+    return posts
+
+
+def sanitise_filename(title, max_length=150):
+    """
+    Create a safe filename from the post title
+    """
+    filename = re.sub(r'[\\/*?:"<>|]', "", title)  # remove invalid chars
+    filename = filename.strip().replace(' ', '_')  # spaces -> underscores
+    return filename[:max_length]  # truncate if too long
+
+
+def print_comment(outfile, comment, level=0, reply_num=None):
+    """
+    Print a comment and all nested replies recursively
+    """
+    indent = '  ' * level
+    if level == 0:
+        prefix = f"{indent}COMMENT {reply_num}:\n"
+        separator = '-' * 20
+    else:
+        prefix = f"{indent}REPLY {reply_num}:\n"
+        separator = '-' * 16
+
+    outfile.write(prefix)
+    outfile.write(f"{indent}{separator}\n")
+    # Convert to readable date
+    formatted_time = datetime.fromisoformat(
+        comment['time']).strftime("%Y-%m-%d %H:%M:%S")
+    outfile.write(f"{indent}Posted: {formatted_time}\n")
+    outfile.write(f"{indent}Upvotes: {comment['upvotes']}\n")
+    # Indent each line in the comment text to preserve indentation on newlines
+    indented_text = "\n".join(f"{indent}{line}" if line.strip(
+    ) else "" for line in comment['text'].splitlines())
+    outfile.write(f"{indented_text}\n\n")
+
+    # Print replies recursively
+    for i, reply in enumerate(comment['replies'], start=1):
+        print_comment(outfile, reply, level=level + 1, reply_num=i)
+
+
+def write_post_to_text(post, output_folder, post_index):
+    """
+    Write a single post (with comments) to a text file
+    """
+    filename_base = sanitise_filename(post['title']) or f"Post_{post_index}"
+    filepath = os.path.join(output_folder, f"{filename_base}.txt")
+
+    with open(filepath, 'w', encoding='utf-8-sig') as outfile:
+        outfile.write('REDDIT THREAD ANALYSIS - NVIVO IMPORT\n')
+        outfile.write('=' * 79 + '\n\n')
+
+        # Thread metadata
+        outfile.write('THREAD METADATA:\n')
+        outfile.write('-' * 40 + '\n')
+        outfile.write(f"Subreddit: {post['subreddit']}\n")
+        outfile.write(f"Title: {post['title']}\n")
+        outfile.write(f"URL: {post['url']}\n")
+        # Convert to readable date
+        formatted_post_time = datetime.fromisoformat(
+            post['post_time']).strftime("%Y-%m-%d %H:%M:%S")
+        outfile.write(f"Posted: {formatted_post_time}\n")
+        outfile.write(f"Post Upvotes: {post['upvotes']}\n")
+        outfile.write(f"Total Comments: {post['number_of_comments']}\n\n")
+
+        # Original post
+        outfile.write('ORIGINAL POST:\n')
+        outfile.write('=' * 39 + '\n')
+        outfile.write(f"{post['text']}\n\n")
+
+        # Comments
+        outfile.write('COMMENTS (sorted by upvotes):\n')
+        outfile.write('=' * 39 + '\n\n')
+
+        sorted_comments = sorted(
+            post.get('comments', []), key=lambda c: c['upvotes'], reverse=True)
+
+        for i, comment in enumerate(sorted_comments, start=1):
+            print_comment(outfile, comment, level=0, reply_num=i)
+
+    print(f"Saved: {filepath}")
+
+
+def main():
+    # Ensure output folder exists
+    os.makedirs(output_folder, exist_ok=True)
+    posts = parse_reddit_csv(filename)
+
+    # Write each post to a separate text file
+    for idx, post in enumerate(posts, start=1):
+        write_post_to_text(post, output_folder, post_index=idx)
+
+    print(f"Successfully wrote {len(posts)} posts to '{output_folder}'")
+
+
+if __name__ == "__main__":
+    main()
